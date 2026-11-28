@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.8-slim
 
 # Patch OS packages so the Trivy gate passes (fixes CVE-2026-124851 in libzstd1)
 RUN apt-get update \
