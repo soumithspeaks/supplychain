@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:   # "Run workflow" button: full build + e2e cluster test on demand
 
 permissions:
   contents: read
@@ -71,3 +72,80 @@ jobs:
           cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
           cosign attest --yes --type spdxjson \
             --predicate sbom.spdx.json "${IMAGE}@${{ steps.push.outputs.digest }}"
+
+  # Runs everything that used to be local: signature verify, kind cluster,
+  # Kyverno policy, admitted-signed pod, denied-unsigned pod.
+  e2e-cluster:
+    needs: build-scan-sign
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Verify signature and SBOM attestation (Phase 2 check)
+        run: |
+          cosign verify "${IMAGE}:${GITHUB_SHA}" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/pipeline.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          cosign download attestation "${IMAGE}@$(cosign triangulate "${IMAGE}:${GITHUB_SHA}")" | head -c 300
+          echo ""
+          echo "PASS: signature + SBOM attestation verified"
+
+      - name: Create kind cluster (Phase 3)
+        run: |
+          curl -sLo kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+          chmod +x kind && sudo mv kind /usr/local/bin/kind
+          kind create cluster --name sc --config k8s/kind-config.yaml
+
+      - name: Install Kyverno (Phase 3)
+        run: |
+          helm repo add kyverno https://kyverno.github.io/kyverno/
+          helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+          kubectl -n kyverno rollout status deploy --timeout=300s
+
+      - name: Apply admission policy (Phase 4)
+        run: |
+          # retry until the policy webhook is ready to accept
+          for i in $(seq 1 12); do
+            kubectl apply -f k8s/verify-policy.yaml && break || { echo "retry $i"; sleep 10; }
+          done
+          kubectl get ivpol
+
+      - name: "Scenario 1: signed image admitted, tag rewritten to digest"
+        run: |
+          kubectl run good --image="${IMAGE}:${GITHUB_SHA}"
+          kubectl wait --for=condition=Ready pod/good --timeout=180s
+          IMG=$(kubectl get pod good -o jsonpath='{.spec.containers[0].image}')
+          echo "pod image: $IMG"
+          case "$IMG" in
+            *"@sha256:"*) echo "PASS: admitted and mutated to digest" ;;
+            *) echo "FAIL: image was not rewritten to a digest"; exit 1 ;;
+          esac
+
+      - name: "Scenario 2: unsigned image blocked"
+        run: |
+          # build + push an image CI never signed (as a laptop push would)
+          docker build -t "${IMAGE}:manual" app
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:manual"
+          set +e
+          OUT=$(kubectl run bad --image="${IMAGE}:manual" 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -eq 0 ]; then
+            echo "FAIL: unsigned image was admitted"; exit 1
+          fi
+          case "$OUT" in
+            *signature*|*denied*) echo "PASS: unsigned image denied" ;;
+            *) echo "FAIL: denied, but for the wrong reason"; exit 1 ;;
+          esac
+
+      - name: Cleanup
+        if: always()
+        run: kind delete cluster --name sc || true
