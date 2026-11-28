@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: supplychain-app
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: supplychain-app
+  template:
+    metadata:
+      labels:
+        app: supplychain-app
+    spec:
+      containers:
+        - name: app
+          # Replace TAG with the sha of a signed image from a green CI run on main
+          image: ghcr.io/soumithspeaks/supplychain:TAG
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
